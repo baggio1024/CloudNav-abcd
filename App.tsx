@@ -175,6 +175,25 @@ function App() {
     categoryId: '',
     categoryName: ''
   });
+
+  // 按需认证：首页浏览免密，仅在进入管理/编辑等功能时要求输入密码
+  const authTokenRef = useRef<string>('');
+  useEffect(() => {
+    authTokenRef.current = authToken || '';
+  }, [authToken]);
+  const pendingActionRef = useRef<(() => void) | null>(null);
+  const requireAuth = (action: () => void) => {
+    if (authTokenRef.current) {
+      action();
+      return;
+    }
+    pendingActionRef.current = action;
+    setIsAuthOpen(true);
+  };
+  const closeAuthModal = () => {
+    pendingActionRef.current = null;
+    setIsAuthOpen(false);
+  };
   
   // --- Helpers & Sync Logic ---
 
@@ -250,6 +269,7 @@ function App() {
                 console.error('Failed to parse error response', e);
             }
             
+            authTokenRef.current = '';
             setAuthToken('');
             localStorage.removeItem(AUTH_KEY);
             setIsAuthOpen(true);
@@ -278,8 +298,8 @@ function App() {
       localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify({ links: newLinks, categories: newCategories }));
 
       // 3. Sync to Cloud (if authenticated)
-      if (authToken) {
-          syncToCloud(newLinks, newCategories, authToken);
+      if (authTokenRef.current) {
+          syncToCloud(newLinks, newCategories, authTokenRef.current);
       }
   };
 
@@ -335,45 +355,50 @@ function App() {
 
   const editLinkFromContextMenu = () => {
     if (!contextMenu.link) return;
-    
-    setEditingLink(contextMenu.link);
-    setIsModalOpen(true);
+    const linkToEdit = contextMenu.link;
     closeContextMenu();
+    requireAuth(() => {
+      setEditingLink(linkToEdit);
+      setIsModalOpen(true);
+    });
   };
 
   const deleteLinkFromContextMenu = () => {
     if (!contextMenu.link) return;
-    
-    if (window.confirm(`确定要删除"${contextMenu.link.title}"吗？`)) {
-      const newLinks = links.filter(link => link.id !== contextMenu.link!.id);
-      updateData(newLinks, categories);
-    }
-    
+    const linkToDelete = contextMenu.link;
     closeContextMenu();
+    requireAuth(() => {
+      if (window.confirm(`确定要删除"${linkToDelete.title}"吗？`)) {
+        const newLinks = links.filter(link => link.id !== linkToDelete.id);
+        updateData(newLinks, categories);
+      }
+    });
   };
 
   const togglePinFromContextMenu = () => {
     if (!contextMenu.link) return;
-    
-    const linkToToggle = links.find(l => l.id === contextMenu.link!.id);
-    if (!linkToToggle) return;
-    
-    // 如果是设置为置顶，则设置pinnedOrder为当前置顶链接数量
-    // 如果是取消置顶，则清除pinnedOrder
-    const updated = links.map(l => {
-      if (l.id === contextMenu.link!.id) {
-        const isPinned = !l.pinned;
-        return { 
-          ...l, 
-          pinned: isPinned,
-          pinnedOrder: isPinned ? links.filter(link => link.pinned).length : undefined
-        };
-      }
-      return l;
-    });
-    
-    updateData(updated, categories);
+    const targetId = contextMenu.link.id;
     closeContextMenu();
+    requireAuth(() => {
+      const linkToToggle = links.find(l => l.id === targetId);
+      if (!linkToToggle) return;
+
+      // 如果是设置为置顶，则设置pinnedOrder为当前置顶链接数量
+      // 如果是取消置顶，则清除pinnedOrder
+      const updated = links.map(l => {
+        if (l.id === targetId) {
+          const isPinned = !l.pinned;
+          return { 
+            ...l, 
+            pinned: isPinned,
+            pinnedOrder: isPinned ? links.filter(link => link.pinned).length : undefined
+          };
+        }
+        return l;
+      });
+      
+      updateData(updated, categories);
+    });
   };
 
   // 加载链接图标缓存
@@ -483,13 +508,16 @@ function App() {
         const expiryTimeMs = expiryDays > 0 ? expiryDays * 24 * 60 * 60 * 1000 : 0;
         
         if (expiryTimeMs > 0 && timeDiff > expiryTimeMs) {
+          authTokenRef.current = '';
           localStorage.removeItem(AUTH_KEY);
           localStorage.removeItem('lastLoginTime');
           setAuthToken(null);
         } else {
+          authTokenRef.current = savedToken;
           setAuthToken(savedToken);
         }
       } else {
+        authTokenRef.current = savedToken;
         setAuthToken(savedToken);
       }
     }
@@ -516,7 +544,7 @@ function App() {
             categoryId: 'common' // Default, Modal will handle selection
         });
         setEditingLink(undefined);
-        setIsModalOpen(true);
+        requireAuth(() => setIsModalOpen(true));
     }
 
     // Initial Data Fetch
@@ -527,13 +555,8 @@ function App() {
             if (authRes.ok) {
                 const authData = await authRes.json();
                 setRequiresAuth(authData.requiresAuth);
-                
-                // 如果需要认证但用户未登录，则不获取数据
-                if (authData.requiresAuth && !savedToken) {
-                    setIsCheckingAuth(false);
-                    setIsAuthOpen(true);
-                    return;
-                }
+                // 首页免密浏览：即使未登录也继续加载导航数据，
+                // 密码仅在进入管理/编辑等功能时校验
             }
         } catch (e) {
             console.warn("Failed to check auth requirement.", e);
@@ -560,6 +583,7 @@ function App() {
                 // 如果返回401，可能是密码过期，清除本地token并要求重新登录
                 const errorData = await res.json();
                 if (errorData.error && errorData.error.includes('过期')) {
+                    authTokenRef.current = '';
                     setAuthToken(null);
                     localStorage.removeItem(AUTH_KEY);
                     setIsAuthOpen(true);
@@ -764,7 +788,7 @@ function App() {
   };
 
   const handleBatchDelete = () => {
-    if (!authToken) { setIsAuthOpen(true); return; }
+    if (!authTokenRef.current) { setIsAuthOpen(true); return; }
     
     if (selectedLinks.size === 0) {
       alert('请先选择要删除的链接');
@@ -780,7 +804,7 @@ function App() {
   };
 
   const handleBatchMove = (targetCategoryId: string) => {
-    if (!authToken) { setIsAuthOpen(true); return; }
+    if (!authTokenRef.current) { setIsAuthOpen(true); return; }
     
     if (selectedLinks.size === 0) {
       alert('请先选择要移动的链接');
@@ -823,6 +847,9 @@ function App() {
         });
         
         if (authResponse.ok) {
+            const pendingAction = pendingActionRef.current;
+            pendingActionRef.current = null;
+            authTokenRef.current = password;
             setAuthToken(password);
             localStorage.setItem(AUTH_KEY, password);
             setIsAuthOpen(false);
@@ -859,6 +886,8 @@ function App() {
                 const expiryTimeMs = (siteSettings.passwordExpiryDays || 7) > 0 ? (siteSettings.passwordExpiryDays || 7) * 24 * 60 * 60 * 1000 : 0;
                 
                 if (expiryTimeMs > 0 && timeDiff > expiryTimeMs) {
+                    pendingActionRef.current = pendingAction;
+                    authTokenRef.current = '';
                     setAuthToken(null);
                     localStorage.removeItem(AUTH_KEY);
                     setIsAuthOpen(true);
@@ -913,6 +942,11 @@ function App() {
                 console.warn("Failed to fetch AI config after login.", e);
             }
             
+            // 验证成功后自动执行此前被密码拦截的操作
+            if (pendingAction) {
+                setTimeout(() => pendingAction(), 0);
+            }
+
             return true;
         }
         return false;
@@ -922,6 +956,7 @@ function App() {
   };
 
   const handleLogout = () => {
+      authTokenRef.current = '';
       setAuthToken(null);
       localStorage.removeItem(AUTH_KEY);
       setSyncStatus('offline');
@@ -991,7 +1026,7 @@ function App() {
   };
 
   const handleAddLink = (data: Omit<LinkItem, 'id' | 'createdAt'>) => {
-    if (!authToken) { setIsAuthOpen(true); return; }
+    if (!authTokenRef.current) { setIsAuthOpen(true); return; }
     
     // 处理URL，确保有协议前缀
     let processedUrl = data.url;
@@ -1052,7 +1087,7 @@ function App() {
   };
 
   const handleEditLink = (data: Omit<LinkItem, 'id' | 'createdAt'>) => {
-    if (!authToken) { setIsAuthOpen(true); return; }
+    if (!authTokenRef.current) { setIsAuthOpen(true); return; }
     if (!editingLink) return;
     
     // 处理URL，确保有协议前缀
@@ -1200,7 +1235,7 @@ function App() {
   );
 
   const handleDeleteLink = (id: string) => {
-    if (!authToken) { setIsAuthOpen(true); return; }
+    if (!authTokenRef.current) { setIsAuthOpen(true); return; }
     if (confirm('确定删除此链接吗?')) {
       updateData(links.filter(l => l.id !== id), categories);
     }
@@ -1209,7 +1244,7 @@ function App() {
   const togglePin = (id: string, e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (!authToken) { setIsAuthOpen(true); return; }
+      if (!authTokenRef.current) { setIsAuthOpen(true); return; }
       
       const linkToToggle = links.find(l => l.id === id);
       if (!linkToToggle) return;
@@ -1349,12 +1384,12 @@ function App() {
   };
 
   const handleUpdateCategories = (newCats: Category[]) => {
-      if (!authToken) { setIsAuthOpen(true); return; }
+      if (!authTokenRef.current) { setIsAuthOpen(true); return; }
       updateData(links, newCats);
   };
 
   const handleDeleteCategory = (catId: string, mode: 'migrate' | 'delete_all' = 'migrate', targetId: string = 'common') => {
-      if (!authToken) { setIsAuthOpen(true); return; }
+      if (!authTokenRef.current) { setIsAuthOpen(true); return; }
       
       // 找出所有要删除的分类ID（包括子分类）
       const idsToDelete = [catId];
@@ -1988,7 +2023,7 @@ function App() {
             isDetailedView ? 'top-3 right-3' : 'top-1/2 -translate-y-1/2 right-2'
           }`}>
               <button 
-                  onClick={(e) => { e.preventDefault(); e.stopPropagation(); setEditingLink(link); setIsModalOpen(true); }}
+                  onClick={(e) => { e.preventDefault(); e.stopPropagation(); requireAuth(() => { setEditingLink(link); setIsModalOpen(true); }); }}
                   className="p-1 text-slate-400 hover:text-blue-500 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-md"
                   title="编辑"
               >
@@ -2004,30 +2039,8 @@ function App() {
 
   return (
     <div className="flex h-screen overflow-hidden text-slate-900 dark:text-slate-50">
-      {/* 认证遮罩层 - 当需要认证时显示 */}
-      {requiresAuth && !authToken && (
-        <div className="fixed inset-0 z-50 bg-white dark:bg-slate-900 flex items-center justify-center">
-          <div className="w-full max-w-md p-6">
-            <div className="text-center mb-8">
-              <div className="mx-auto w-16 h-16 bg-blue-100 dark:bg-blue-900/30 rounded-full flex items-center justify-center mb-4">
-                <Lock className="w-8 h-8 text-blue-600 dark:text-blue-400" />
-              </div>
-              <h1 className="text-2xl font-bold text-slate-900 dark:text-slate-50 mb-2">
-                需要身份验证
-              </h1>
-              <p className="text-slate-600 dark:text-slate-400">
-                此导航页面设置了访问密码，请输入密码以继续访问
-              </p>
-            </div>
-            <AuthModal isOpen={true} onLogin={handleLogin} />
-          </div>
-        </div>
-      )}
-      
-      {/* 主要内容 - 只有在不需要认证或已认证时显示 */}
-      {(!requiresAuth || authToken) && (
-        <>
-          <AuthModal isOpen={isAuthOpen} onLogin={handleLogin} />
+      {/* 首页始终展示；密码仅在进入管理/编辑等功能时校验 */}
+      <AuthModal isOpen={isAuthOpen} onLogin={handleLogin} onClose={closeAuthModal} />
       
       <CategoryAuthModal 
         isOpen={!!catAuthModalData}
@@ -2133,7 +2146,7 @@ function App() {
             <div className="flex items-center justify-between pt-4 pb-2 px-8">
                <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">分类目录</span>
                <button 
-                  onClick={() => { if(!authToken) setIsAuthOpen(true); else setIsCatManagerOpen(true); }}
+                  onClick={() => requireAuth(() => setIsCatManagerOpen(true))}
                   className="p-1 text-slate-400 hover:text-blue-500 hover:bg-slate-100 dark:hover:bg-slate-700 rounded"
                   title="管理分类"
                >
@@ -2213,7 +2226,7 @@ function App() {
             
             <div className="grid grid-cols-3 gap-2 mb-2">
                 <button 
-                    onClick={() => { if(!authToken) setIsAuthOpen(true); else setIsImportModalOpen(true); }}
+                    onClick={() => requireAuth(() => setIsImportModalOpen(true))}
                     className="flex flex-col items-center justify-center gap-1 p-2 text-xs text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 rounded-lg border border-slate-200 dark:border-slate-600 transition-all"
                     title="导入书签"
                 >
@@ -2222,7 +2235,7 @@ function App() {
                 </button>
                 
                 <button 
-                    onClick={() => { if(!authToken) setIsAuthOpen(true); else setIsBackupModalOpen(true); }}
+                    onClick={() => requireAuth(() => setIsBackupModalOpen(true))}
                     className="flex flex-col items-center justify-center gap-1 p-2 text-xs text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 rounded-lg border border-slate-200 dark:border-slate-600 transition-all"
                     title="备份与恢复"
                 >
@@ -2231,7 +2244,7 @@ function App() {
                 </button>
 
                 <button 
-                    onClick={() => setIsSettingsModalOpen(true)}
+                    onClick={() => requireAuth(() => setIsSettingsModalOpen(true))}
                     className="flex flex-col items-center justify-center gap-1 p-2 text-xs text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-700 rounded-lg border border-slate-200 dark:border-slate-600 transition-all"
                     title="AI 设置"
                 >
@@ -2245,7 +2258,7 @@ function App() {
                  {syncStatus === 'saving' && <Loader2 className="animate-spin w-3 h-3 text-blue-500" />}
                  {syncStatus === 'saved' && <CheckCircle2 className="w-3 h-3 text-green-500" />}
                  {syncStatus === 'error' && <AlertCircle className="w-3 h-3 text-red-500" />}
-                 {authToken ? <span className="text-green-600">已同步</span> : <span className="text-amber-500">离线</span>}
+                 {authToken ? <span className="text-green-600">已同步</span> : <span className="text-amber-500">只读</span>}
                </div>
 
                <a 
@@ -2319,7 +2332,7 @@ function App() {
                 {/* 搜索配置管理按钮 */}
                 {searchMode === 'external' && (
                   <button
-                    onClick={() => setIsSearchConfigModalOpen(true)}
+                    onClick={() => requireAuth(() => setIsSearchConfigModalOpen(true))}
                     className="p-1.5 text-slate-400 hover:text-blue-500 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-colors"
                     title="管理搜索源"
                   >
@@ -2477,7 +2490,7 @@ function App() {
             {/* 登录/退出按钮 - 移动端：搜索框展开时隐藏，桌面端始终显示 */}
             <div className={`${isMobileSearchOpen ? 'hidden' : 'flex'}`}>
               {!authToken ? (
-                  <button onClick={() => setIsAuthOpen(true)} className="flex items-center gap-2 bg-slate-200 dark:bg-slate-700 px-3 py-1.5 rounded-full text-xs font-medium">
+                  <button onClick={() => { pendingActionRef.current = null; setIsAuthOpen(true); }} className="flex items-center gap-2 bg-slate-200 dark:bg-slate-700 px-3 py-1.5 rounded-full text-xs font-medium">
                       <Cloud size={14} /> <span className="hidden sm:inline">登录</span>
                   </button>
               ) : (
@@ -2490,7 +2503,7 @@ function App() {
             {/* 添加按钮 - 移动端：搜索框展开时隐藏，桌面端始终显示 */}
             <div className={`${isMobileSearchOpen ? 'hidden' : 'flex'}`}>
               <button
-                onClick={() => { if(!authToken) setIsAuthOpen(true); else { setEditingLink(undefined); setIsModalOpen(true); }}}
+                onClick={() => requireAuth(() => { setEditingLink(undefined); setIsModalOpen(true); })}
                 className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-3 py-2 rounded-full text-sm font-medium shadow-lg shadow-blue-500/30"
               >
                 <Plus size={16} /> <span className="hidden sm:inline">添加</span>
@@ -2518,7 +2531,7 @@ function App() {
                         {isSortingPinned ? (
                             <div className="flex gap-2">
                                 <button 
-                                    onClick={savePinnedSorting}
+                                    onClick={() => requireAuth(savePinnedSorting)}
                                     className="flex items-center gap-1 px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded-full transition-colors"
                                     title="保存顺序"
                                 >
@@ -2535,7 +2548,7 @@ function App() {
                             </div>
                         ) : (
                             <button 
-                                onClick={() => setIsSortingPinned(true)}
+                                onClick={() => requireAuth(() => setIsSortingPinned(true))}
                                 className="flex items-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-full transition-colors"
                                 title="排序"
                             >
@@ -2661,7 +2674,7 @@ function App() {
                          isSortingMode === selectedCategory ? (
                              <div className="flex gap-2">
                                  <button 
-                                     onClick={saveSorting}
+                                     onClick={() => requireAuth(saveSorting)}
                                      className="flex items-center gap-1 px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded-full transition-colors"
                                      title="保存顺序"
                                  >
@@ -2679,7 +2692,7 @@ function App() {
                          ) : (
                              <div className="flex gap-2">
                                  <button 
-                                     onClick={toggleBatchEditMode}
+                                     onClick={() => requireAuth(toggleBatchEditMode)}
                                      className={`flex items-center gap-1 px-3 py-1.5 text-white text-xs font-medium rounded-full transition-colors ${
                                          isBatchEditMode 
                                              ? 'bg-red-600 hover:bg-red-700' 
@@ -2692,7 +2705,7 @@ function App() {
                                  {isBatchEditMode ? (
                                      <>
                                          <button 
-                                             onClick={handleBatchDelete}
+                                             onClick={() => requireAuth(handleBatchDelete)}
                                              className="flex items-center gap-1 px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-medium rounded-full transition-colors"
                                              title="批量删除"
                                          >
@@ -2742,7 +2755,7 @@ function App() {
                                                     return flattened.map(cat => (
                                                       <button
                                                           key={cat.id}
-                                                          onClick={() => handleBatchMove(cat.id)}
+                                                          onClick={() => requireAuth(() => handleBatchMove(cat.id))}
                                                           className="w-full text-left px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-900/30 border-b border-slate-100 dark:border-slate-700 last:border-0 transition-colors"
                                                       >
                                                           {cat.displayName}
@@ -2754,7 +2767,7 @@ function App() {
                                      </>
                                  ) : (
                                      <button 
-                                         onClick={() => startSorting(selectedCategory)}
+                                         onClick={() => requireAuth(() => startSorting(selectedCategory))}
                                          className="flex items-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-full transition-colors"
                                          title="排序"
                                      >
@@ -2780,7 +2793,7 @@ function App() {
                                 <Search size={40} className="opacity-30 mb-4" />
                                 <p>没有找到相关内容</p>
                                 {selectedCategory !== 'all' && (
-                                    <button onClick={() => setIsModalOpen(true)} className="mt-4 text-blue-500 hover:underline">添加一个?</button>
+                                    <button onClick={() => requireAuth(() => setIsModalOpen(true))} className="mt-4 text-blue-500 hover:underline">添加一个?</button>
                                 )}
                             </>
                         )}
@@ -2905,8 +2918,6 @@ function App() {
             title={qrCodeModal.title || ''}
             onClose={() => setQrCodeModal({ isOpen: false, url: '', title: '' })}
           />
-        </>
-      )}
     </div>
   );
 }
